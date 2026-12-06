@@ -1,55 +1,186 @@
-name: Approved release preparation
+name: Publish approved GitHub release
 on:
   workflow_dispatch:
     inputs:
-      version:
-        description: 'Approved release version (must match plugin metadata)'
+      tag:
+        description: 'Existing annotated or signed tag, exactly v<plugin-version>'
         required: true
         type: string
+      version:
+        description: 'Plugin version, exactly matching headers and readme metadata'
+        required: true
+        type: string
+      prerelease:
+        description: 'Mark this GitHub Release as a prerelease'
+        required: true
+        default: true
+        type: boolean
       approval:
-        description: 'Type PREPARE to generate gated release artifacts; publication remains disabled'
+        description: 'Type PUBLISH to create the approved GitHub Release and upload its assets'
         required: true
         type: string
 permissions:
-  contents: read
+  contents: write
   attestations: write
   id-token: write
+  checks: read
   actions: read
+concurrency:
+  group: publish-release-${{ inputs.tag }}
+  cancel-in-progress: false
 jobs:
-  prepare:
-    if: inputs.approval == 'PREPARE'
+  publish:
+    if: inputs.approval == 'PUBLISH'
     environment: release
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ inputs.tag }}
+      VERSION: ${{ inputs.version }}
+      PRERELEASE: ${{ inputs.prerelease }}
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
-        with: {persist-credentials: false, ref: "${{ github.ref }}" }
-      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.tag }}
+          fetch-depth: 0
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with: {node-version: '22', cache: npm}
+      - name: Validate approved tag and release version
+        run: |
+          set -euo pipefail
+          test "$TAG" = "v$VERSION"
+          test "$(git cat-file -t "refs/tags/$TAG")" = tag
+          test "$(git rev-parse "$TAG^{commit}")" = "$GITHUB_SHA"
+          test "$(node -p "require('./package.json').version")" = "$VERSION"
+          grep -Fxq " * Version: $VERSION" ramsey-labels-independent.php
+          grep -Fxq " * Version: $VERSION" public/src/ramsey-labels.php
+          grep -Fxq "Stable tag: $VERSION" readme.txt
+      - name: Require completed CI checks for this tagged commit
+        run: |
+          set -euo pipefail
+          checks="$(gh api --paginate "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs?per_page=100" --jq '.check_runs[] | [.name, .status, .conclusion] | @tsv')"
+          require_success() {
+            local name="$1"
+            local matches
+            matches="$(printf '%s\n' "$checks" | awk -F '\t' -v name="$name" '$1 == name { print }')"
+            test -n "$matches"
+            ! printf '%s\n' "$matches" | awk -F '\t' '$2 != "completed" || $3 != "success" { exit 1 }'
+          }
+          require_success javascript
+          require_success php
+          require_success oldest-supported
+          require_success security-license
+          require_success 'CodeQL JavaScript security-extended'
+          require_success sast-and-supply-chain
+          matrix="$(printf '%s\n' "$checks" | awk -F '\t' '$1 ~ /^integration-browser-package / { print }')"
+          test "$(printf '%s\n' "$matrix" | sed '/^$/d' | wc -l)" -ge 2
+          ! printf '%s\n' "$matrix" | awk -F '\t' '$2 != "completed" || $3 != "success" { exit 1 }'
       - run: npm ci --ignore-scripts
       - run: sudo apt-get update && sudo apt-get install -y jq
-      - run: test "$(node -p "require('./package.json').version")" = "${{ inputs.version }}"
       - run: bin/release-supply-chain.sh
-      - name: Scan exact release artifacts
+      - name: Verify the public installable plugin ZIP
         run: |
+          set -euo pipefail
+          PUBLIC_ZIP="build/public/ramsey-labels-$VERSION.zip"
+          bin/verify-release-plugin.py "$VERSION" "$PUBLIC_ZIP"
+          unzip -t "$PUBLIC_ZIP"
+      - name: Scan exact release artifacts and SBOM
+        run: |
+          set -euo pipefail
           mkdir -p build/release/reports
           docker run --rm -v "$PWD/build:/build:ro" -v "$PWD/build/release/reports:/reports" aquasec/trivy@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb \
             fs --format json --output /reports/trivy-release.json /build
+          docker run --rm -v "$PWD/build:/build:ro" -v "$PWD/build/release/reports:/reports" aquasec/trivy@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb \
+            sbom --format json --output /reports/trivy-public-sbom.json "/build/release/ramsey-labels-$VERSION.cdx.json"
+      - name: Generate release security summary and all-asset checksums
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, pathlib
+          version = os.environ['VERSION']
+          reports = pathlib.Path('build/release/reports')
+          trivy = json.loads((reports / 'trivy-release.json').read_text())
+          sbom = json.loads((reports / 'trivy-public-sbom.json').read_text())
+          vulnerabilities = lambda report: [
+              vulnerability for item in report.get('Results', [])
+              for vulnerability in item.get('Vulnerabilities') or []
+          ]
+          findings = vulnerabilities(trivy) + vulnerabilities(sbom)
+          blocking = [finding for finding in findings if finding.get('Severity') in {'CRITICAL', 'HIGH'}]
+          pathlib.Path('build/release/security-summary.json').write_text(json.dumps({
+              'version': version,
+              'source_commit': os.environ['GITHUB_SHA'],
+              'scanner': 'Trivy 0.76.2',
+              'release_artifact_vulnerabilities': len(vulnerabilities(trivy)),
+              'public_sbom_vulnerabilities': len(vulnerabilities(sbom)),
+              'blocking_high_or_critical': blocking,
+              'result': 'pass' if not blocking else 'blocked',
+          }, indent=2) + '\n')
+          if blocking:
+              raise SystemExit('Release blocked by HIGH or CRITICAL Trivy findings; review docs/security-triage.md.')
+          PY
+          (
+            cd build
+            sha256sum \
+              "ramsey-labels-independent-$VERSION.zip" \
+              "public/ramsey-labels-$VERSION.zip" \
+              release/*.json release/*.sha256 release/reports/*.json \
+              > release/SHA256SUMS
+          )
       - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be
         with:
           subject-path: |
-            build/ramsey-labels-independent-*.zip
-            build/public/ramsey-labels-*.zip
-      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4
+            build/public/ramsey-labels-${{ inputs.version }}.zip
+            build/ramsey-labels-independent-${{ inputs.version }}.zip
+      - name: Verify GitHub artifact attestations before publication
+        run: |
+          gh attestation verify "build/public/ramsey-labels-$VERSION.zip" --repo "$GITHUB_REPOSITORY"
+          gh attestation verify "build/ramsey-labels-independent-$VERSION.zip" --repo "$GITHUB_REPOSITORY"
+      - name: Write release notes
+        run: |
+          cat > build/release/RELEASE-NOTES.md <<EOF
+          # Ramsey Labels $VERSION
+
+          ## Install
+
+          Download **ramsey-labels-$VERSION.zip**, upload it in WordPress under **Plugins → Add New → Upload Plugin**, then activate **Ramsey Labels**.
+
+          Do not activate it alongside the legacy **Ramsey Labels Independent** package. The legacy ZIP is attached only for supported in-place upgrades from earlier RC installations.
+
+          ## Verification
+
+          Verify all downloaded assets with the SHA256SUMS file. CycloneDX and SPDX runtime SBOMs, manifest provenance, Trivy security summary, and GitHub artifact attestations are included with this release.
+          EOF
+      - name: Create GitHub Release with installable versioned assets
+        run: |
+          set -euo pipefail
+          args=("$TAG" --verify-tag --title "Ramsey Labels $VERSION" --notes-file build/release/RELEASE-NOTES.md)
+          if [ "$PRERELEASE" = true ]; then args+=(--prerelease); fi
+          gh release create "${args[@]}" \
+            "build/public/ramsey-labels-$VERSION.zip" \
+            "build/public/ramsey-labels-$VERSION.zip.sha256" \
+            "build/ramsey-labels-independent-$VERSION.zip" \
+            "build/ramsey-labels-independent-$VERSION.zip.sha256" \
+            build/release/SHA256SUMS \
+            build/release/ramsey-labels-*.cdx.json \
+            build/release/ramsey-labels-*.spdx.json \
+            build/release/ramsey-labels-*.provenance.json \
+            build/release/ramsey-labels-*.sbom.sha256 \
+            build/release/security-summary.json \
+            build/release/RELEASE-NOTES.md
+      - name: Download and verify the published public ZIP
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/ramsey-labels-release
+          gh release download "$TAG" --pattern "ramsey-labels-$VERSION.zip" --dir /tmp/ramsey-labels-release
+          cmp "build/public/ramsey-labels-$VERSION.zip" "/tmp/ramsey-labels-release/ramsey-labels-$VERSION.zip"
+          bin/verify-release-plugin.py "$VERSION" "/tmp/ramsey-labels-release/ramsey-labels-$VERSION.zip"
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        if: always()
         with:
-          name: approved-release-preparation-${{ github.sha }}
-          path: |
-            build/release/
-            build/ramsey-labels-independent-*.zip
-            build/ramsey-labels-independent-*.zip.sha256
-            build/artifact-manifest.json
-            build/public/ramsey-labels-*.zip
-            build/public/ramsey-labels-*.zip.sha256
-            build/public/artifact-manifest.json
+          name: release-evidence-${{ inputs.tag }}
+          path: build/release/
           retention-days: 90
-          if-no-files-found: error
+          if-no-files-found: warn

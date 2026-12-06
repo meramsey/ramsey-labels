@@ -6,6 +6,14 @@ repo=$(git rev-parse --show-toplevel)
 cd "$repo"
 expected_name=${RLI_EXPECTED_GIT_NAME:-$(git config --local --get ramseyLabelsIdentity.name || true)}
 expected_email=${RLI_EXPECTED_GIT_EMAIL:-$(git config --local --get ramseyLabelsIdentity.email || true)}
+github_repository=${RLI_GITHUB_REPOSITORY:-}
+if [[ -z "$github_repository" ]]; then
+    case "$(git config --get remote.origin.url 2>/dev/null || true)" in
+        https://github.com/meramsey/ramsey-labels.git|git@github.com:meramsey/ramsey-labels.git)
+            github_repository=meramsey/ramsey-labels
+            ;;
+    esac
+fi
 
 if [[ -z "$expected_name" || -z "$expected_email" ]]; then
     printf '%s\n' 'Identity guard: expected maintainer identity is not configured.' >&2
@@ -64,10 +72,10 @@ check_current() {
 # Only accept that name on an API-verified, GitHub-signed two-parent merge.
 verified_web_merge() {
     local commit=$1 verified
-    [[ ${RLI_GITHUB_REPOSITORY:-} == meramsey/ramsey-labels ]] || return 1
+    [[ "$github_repository" == meramsey/ramsey-labels ]] || return 1
     [[ $(git show -s --format='%P' "$commit" | wc -w) -eq 2 ]] || return 1
     [[ $(git show -s --format='%cn <%ce>' "$commit") == 'GitHub <noreply@github.com>' ]] || return 1
-    verified=$(gh api "repos/$RLI_GITHUB_REPOSITORY/commits/$commit" --jq \
+    verified=$(gh api "repos/$github_repository/commits/$commit" --jq \
         '.commit.verification.verified and .commit.verification.reason == "valid" and .committer.login == "web-flow" and (.parents | length) == 2') || return 1
     [[ "$verified" == true ]]
 }
