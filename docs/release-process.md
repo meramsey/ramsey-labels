@@ -30,10 +30,13 @@ artifacts. Development dependencies are not runtime dependencies and are not shi
 
 ## Approved publication only
 
-The manual `release.yml` workflow is environment-gated and prepares artifacts/provenance only when
-its approval input and GitHub Environment approval are supplied. A separate owner-approved action
-must create an annotated/signed tag and GitHub Release. Verify downloaded asset hashes and
-attestation/provenance before announcing a release.
+Create an annotated or signed `v<version>` tag only after explicit owner approval. The manual
+`release.yml` workflow then requires both the `release` GitHub Environment approval and the exact
+`PUBLISH` confirmation. It verifies the tag/version, required CI checks, generated public installable
+ZIP, SBOMs, checksums, release scans, and attestations before creating a GitHub Release. It uploads
+`ramsey-labels-<version>.zip` as the primary installable asset, then downloads and byte-verifies it
+after publication. The legacy independent ZIP is attached only for documented in-place upgrades; do
+not install both packages together.
 
 ## Rollback
 
